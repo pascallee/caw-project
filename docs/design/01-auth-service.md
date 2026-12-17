@@ -30,11 +30,14 @@ The Auth Service is the identity provider and authorization source of truth for 
 ## 2. Runtime & Dependencies
 
 - FastAPI routers (Uvicorn ASGI server).
-- **Authlib** for the OpenID Connect client flow; **python3-saml** (or equivalent) for SAML.
-- **PyJWT** (or Authlib's JWT support) for RS256 signing and JWKS generation
-  (`cryptography` provides the underlying RSA primitives).
+- **Authlib** for the OpenID Connect client flow; **python3-saml** (or equivalent) for SAML
+  (it needs the native `xmlsec` libraries in the container image).
+- Authlib's Starlette/FastAPI client keeps the login `state`/`nonce` between redirect and callback:
+  add Starlette's `SessionMiddleware` or give Authlib a cache.
+- **PyJWT** (`pyjwt[crypto]`) for RS256 signing; the JWKS document is built from the public keys
+  with `RSAAlgorithm.to_jwk` (`cryptography` provides the underlying RSA primitives).
 - SQLAlchemy 2.0 (async) + asyncpg for PostgreSQL; Alembic for migrations.
-- `redis-py` (`redis.asyncio`) for the R1 denylist + token cache.
+- `redis-py` (`redis.asyncio`) for the R1 denylist, auth codes and profile cache.
 - Signing keys: RSA key pair stored as a secret; supports key rotation (multiple `kid`s,
   one active for signing, several valid for verification).
 
@@ -42,17 +45,18 @@ The Auth Service is the identity provider and authorization source of truth for 
 
 ## 3. Public Interface (REST)
 
-Base path `/api/v1`. Token endpoints and JWKS are unauthenticated; all others require Bearer.
+Base path `/api/v1`, except `/.well-known/*`, which is served from the host root. The Auth column
+shows which endpoints need a Bearer token.
 
 | Method | Path | Auth | Purpose |
 |--------|------|------|---------|
 | GET | `/.well-known/jwks.json` | none | Public verification keys (JWKS). |
 | GET | `/.well-known/openid-configuration` | none | OIDC discovery (if acting as OP). |
-| GET | `/auth/login/{provider}` | none | Begin external OIDC/SAML login (redirect). |
+| GET | `/auth/login/{provider}` | none | Begin external OIDC/SAML login (redirect). Query: `code_challenge`, `code_challenge_method=S256`, `state`, `redirect_uri`. |
 | GET | `/auth/callback/{provider}` | none | Provider callback; establishes identity, redirects to SPA with auth code. |
 | POST | `/auth/token` | none | Exchange auth code (PKCE) for access + refresh tokens. |
 | POST | `/auth/refresh` | none | Rotate refresh token → new access + refresh. |
-| POST | `/auth/logout` | Bearer | Revoke current token's `jti` + refresh token. |
+| POST | `/auth/logout` | Bearer | Revoke current token's `jti` + the refresh token sent in the body (`{ "refresh_token": "..." }`). |
 | GET | `/auth/userinfo` | Bearer | Claims for the current token. |
 | GET | `/users/me` | Bearer | Current user profile. |
 | PATCH | `/users/me` | Bearer | Update own profile (display name, avatar ref). |
@@ -86,6 +90,8 @@ Access-token claims follow Conventions §5.1. The Auth Service is the only issue
 ## 4. Data Model (PostgreSQL)
 
 ```sql
+CREATE EXTENSION IF NOT EXISTS citext;       -- needed for users.email
+
 CREATE TABLE users (
     id            uuid PRIMARY KEY,
     email         citext NOT NULL UNIQUE,
@@ -124,9 +130,9 @@ CREATE TABLE workspace_members (
 
 -- Refresh tokens are persisted (rotation + revocation). Access tokens are NOT stored.
 CREATE TABLE refresh_tokens (
-    id            uuid PRIMARY KEY,          -- the token's jti family root
+    id            uuid PRIMARY KEY,          -- one row per issued refresh token
     user_id       uuid NOT NULL REFERENCES users(id),
-    token_hash    bytea NOT NULL,            -- SHA-256 of the opaque refresh token
+    token_hash    bytea NOT NULL UNIQUE,     -- SHA-256 of the opaque refresh token (lookup key)
     issued_at     timestamptz NOT NULL DEFAULT now(),
     expires_at    timestamptz NOT NULL,
     rotated_to    uuid NULL REFERENCES refresh_tokens(id),  -- set when rotated
@@ -135,10 +141,11 @@ CREATE TABLE refresh_tokens (
 CREATE INDEX ix_refresh_user ON refresh_tokens (user_id) WHERE revoked_at IS NULL;
 ```
 
-SQLAlchemy models map one-to-one to these tables; Alembic owns the migration history.
+A token family is the chain linked by `rotated_to`. SQLAlchemy models map one-to-one to these tables; Alembic owns the migration history.
 
 ### 4.1 Redis (R1) usage
 - `auth:revoked:{jti}` → `"1"`, TTL = remaining access-token lifetime. Written on logout.
+- `auth:code:{code}` → user ID, `code_challenge`, `redirect_uri`. Single use (`GETDEL`), TTL ≈ 60 s.
 - `auth:userinfo:{userId}` → cached profile blob, short TTL, to speed up `/userinfo`.
 
 ---
@@ -146,19 +153,23 @@ SQLAlchemy models map one-to-one to these tables; Alembic owns the migration his
 ## 5. Internal Design
 
 ### 5.1 Login flow (OIDC, PKCE)
-1. SPA hits `/auth/login/{provider}` → 302 to external IdP.
+1. SPA generates a PKCE `code_verifier`, then hits `/auth/login/{provider}` with the matching
+   `code_challenge` and its own `state` → 302 to external IdP.
 2. IdP redirects to `/auth/callback/{provider}`; service validates, upserts `users` +
-   `external_identities`, then redirects to the SPA redirect URI with a short-lived auth code.
-3. SPA calls `/auth/token` with the code + PKCE `code_verifier` → access + refresh tokens.
+   `external_identities`, then redirects to the SPA redirect URI with a short-lived auth code and
+   the SPA's `state`.
+3. SPA calls `/auth/token` with the code + PKCE `code_verifier`; the service checks it against
+   the stored `code_challenge` → access + refresh tokens.
 
 ### 5.2 Refresh rotation
 On `/auth/refresh`: look up by `token_hash`, ensure not revoked/expired, mint a new pair,
-set `rotated_to` and `revoked_at` on the old row (reuse of a rotated token ⇒ revoke the whole
-family and 401 — detects token theft).
+set `rotated_to` and `revoked_at` on the old row, in one transaction with the old row locked
+(reuse of a rotated token ⇒ follow `rotated_to` to revoke the rest of the family and 401 —
+detects token theft).
 
 ### 5.3 Token verification (for other services)
 Other services do NOT call this service per request. They fetch JWKS and verify locally with
-PyJWT/Authlib (Conventions §5). This service only needs to keep JWKS current and maintain the
+PyJWT (Conventions §5). This service only needs to keep JWKS current and maintain the
 denylist.
 
 ---

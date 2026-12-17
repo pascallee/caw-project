@@ -31,10 +31,10 @@ login flow (PKCE), and direct-to-MinIO uploads.
 | Routing | React Router | |
 | Server state / data fetching | TanStack Query | Caching, mutations, optimistic updates over REST. |
 | Client/UI state | Zustand (or Redux Toolkit) | Lightweight global state (current user, presence). |
-| Real-time | `socket.io-client` | Two connections: messaging (`/messaging`) + canvas (`/canvas`). |
+| Real-time | `socket.io-client` | Two connections: messaging (`/messaging`) + canvas (`/canvas`), one per service. |
 | CRDT | `yjs` + a Socket.IO provider (custom, see §5.3) | Canvas document state. |
 | Canvas rendering | `react-konva` / `pixi.js` / custom WebGL | Pick per perf needs (Open Decision). |
-| Auth | `oidc-client-ts` | Authorization Code + PKCE against Auth service. |
+| Auth | Small PKCE client (or `oidc-client-ts`) | `oidc-client-ts` expects a standard OIDC provider (discovery, authorization endpoint, form-encoded token requests). It fits only if Auth becomes a full OP (Decision D5); the endpoints in the Auth doc need a small custom client. |
 | Forms / validation | React Hook Form + Zod | Zod schemas mirror `collabhub-contracts` (Pydantic models). |
 | Styling | (team choice) Tailwind / CSS Modules | |
 
@@ -64,14 +64,17 @@ login flow (PKCE), and direct-to-MinIO uploads.
 
 ## 4. Auth Flow (OIDC + PKCE)
 
-1. Unauthenticated → redirect to Auth service `/auth/login/{provider}`.
-2. After provider callback, the SPA receives an auth code at its redirect URI.
+1. Unauthenticated → generate PKCE verifier + `state`, redirect to Auth service
+   `/auth/login/{provider}` with the `code_challenge`.
+2. After provider callback, the SPA receives an auth code at its redirect URI and checks `state`.
 3. SPA exchanges code + PKCE verifier at `POST /auth/token` → access + refresh tokens.
 4. **Token storage:** access token in memory; refresh token in an HttpOnly cookie if the
    deployment supports same-site cookies, else secure storage (Open Decision — avoid
    localStorage for refresh tokens).
 5. An Axios/fetch interceptor attaches `Authorization: Bearer`; on 401 it calls `/auth/refresh`
-   once (rotation) and retries, else routes to login.
+   once (rotation) and retries, else routes to login. Allow only one refresh at a time, across
+   parallel requests and browser tabs (e.g. Web Locks): a second refresh with the same token looks
+   like token theft and revokes the whole session (Auth doc §5.2).
 6. Socket.IO connections pass the access token in the handshake `auth` payload (per Conventions
    §6) and re-acquire it on reconnect.
 
@@ -80,8 +83,9 @@ login flow (PKCE), and direct-to-MinIO uploads.
 ## 5. Real-Time Integration
 
 ### 5.1 Connection management
-Two long-lived Socket.IO connections — namespaces `/messaging` and `/canvas` — created lazily,
-with automatic reconnect (Socket.IO's built-in exponential backoff). On reconnect, re-join the
+Two long-lived Socket.IO connections — namespaces `/messaging` and `/canvas` — created lazily.
+The two services are separate servers, so behind one host each needs its own Socket.IO `path`.
+Both connect with automatic reconnect (Socket.IO's built-in exponential backoff). On reconnect, re-join the
 rooms/documents the user was in and re-sync. A single shared "connection state" surfaces
 offline/reconnecting UI.
 
@@ -100,7 +104,7 @@ offline/reconnecting UI.
   - On `join_document`, perform the sync handshake (`sync_step1`/`sync_step2`, Canvas doc §3.2),
     feeding the server's state into the local `Y.Doc`.
   - Local Yjs `update` events → emit `sync_update(documentId, update)`.
-  - Incoming `update` → `Y.applyUpdate(doc, update)`.
+  - Incoming `update` → pick the `Y.Doc` by `documentId`, then `Y.applyUpdate(doc, update)`.
   - Yjs **awareness** (cursor, selection, user color) → `awareness_update`; incoming awareness
     renders remote cursors; `peer_left` clears them.
 - Initial load may also use REST `GET /documents/{id}/snapshot` to seed before the handshake
@@ -121,7 +125,7 @@ offline/reconnecting UI.
 ---
 
 ## 7. Cross-Cutting
-- **Error handling:** parse RFC 7807 Problem Details (Conventions §4.2) into typed UI errors;
+- **Error handling:** parse RFC 9457 Problem Details (Conventions §4.2) into typed UI errors;
   show `errors` map on forms.
 - **Offline / reconnect:** queue outgoing chat sends while disconnected; Yjs naturally
   reconciles canvas edits on reconnect.

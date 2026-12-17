@@ -5,7 +5,7 @@
 
 **Status:** Draft · **Runtime:** Python 3.12 / FastAPI (Uvicorn)
 **Owns:** asset metadata, presigned URL issuance, bucket layout
-**Depends on:** PostgreSQL (own DB), MinIO (S3-compatible), Redis Streams (R3)
+**Depends on:** PostgreSQL (own DB), MinIO (S3-compatible), Redis Streams (R3), Redis Cache (R1, token denylist only)
 
 ---
 
@@ -17,7 +17,8 @@ MinIO using presigned URLs**; the service only issues URLs and tracks metadata.
 
 **Owns:** asset metadata (owner, type, size, status), presigned URL generation, bucket/key
 layout, post-upload confirmation, enqueuing processing jobs.
-**Produces:** thumbnail/optimisation jobs to `jobs:thumbnail` (R3), consumed by the Worker.
+**Produces:** thumbnail/optimisation jobs to `jobs:thumbnail` and file-metadata index jobs to
+`jobs:index` (R3), consumed by the Worker.
 **Does NOT own:** actual image processing (Worker does it), referencing logic (Messaging/Canvas
 store asset IDs and decide what an asset belongs to).
 
@@ -26,8 +27,9 @@ store asset IDs and decide what an asset belongs to).
 ## 2. Runtime & Dependencies
 - FastAPI REST only (no Socket.IO).
 - S3-compatible client (`boto3` pointed at MinIO, or the `minio` Python SDK) **behind an
-  `ObjectStore` protocol/ABC** so MinIO ↔ Azure Blob is a config/implementation swap, not a
-  code change (Conventions §8).
+  `ObjectStore` protocol/ABC** so moving from MinIO to Azure Blob means a new implementation,
+  not changes to calling code (Conventions §8). Both SDKs are blocking: run network calls such as
+  HEAD in a thread (`asyncio.to_thread`). Generating a presigned URL with `boto3` is local.
 - SQLAlchemy 2.0 (async) + asyncpg; Alembic migrations.
 - `redis-py` (`redis.asyncio`) for R3.
 
@@ -45,6 +47,7 @@ The upload is a three-step handshake so the blob goes client → MinIO directly.
 | GET | `/assets/{id}/download-url` | viewer | Presigned **GET** URL (time-limited). |
 | GET | `/assets/{id}/thumbnail-url?size=` | viewer | Presigned GET for a generated variant. |
 | DELETE | `/assets/{id}` | owner | Soft-delete metadata; schedule blob deletion via retention job. |
+| POST | `/assets/{id}/variants` | service token | Internal: Worker reports generated variants. Not exposed at the ingress. |
 
 `POST /assets/upload-url`
 ```json
@@ -53,7 +56,7 @@ The upload is a three-step handshake so the blob goes client → MinIO directly.
 // response
 {
   "assetId": "uuid",
-  "uploadUrl": "https://minio/collabhub-uploads/...&X-Amz-Signature=...",
+  "uploadUrl": "https://minio/collabhub-assets/...?...&X-Amz-Signature=...",
   "method": "PUT",
   "headers": { "Content-Type": "image/png" },
   "expiresAt": "2026-06-03T10:20:00Z"
@@ -103,25 +106,29 @@ CREATE TABLE asset_variants (
 - Bucket `collabhub-assets` (or per-purpose buckets). Object key
   `{workspaceId}/{purpose}/{assetId}/{fileName}`. Variants under
   `{...}/{assetId}/variants/{kind}`.
-- Presigned PUT/GET expiry short (e.g. 15 min). Enforce `Content-Type` and a max size via the
-  presigned policy where the backend supports it.
+- Presigned PUT/GET expiry short (e.g. 15 min). Sign `Content-Type` into the PUT. A presigned
+  PUT has no size-range rule (only a presigned POST policy does), so check the size at `confirm`
+  and delete objects over the limit.
+- The host name is part of the signature, so sign with the address browsers use
+  (`OBJECT_STORE_PUBLIC_ENDPOINT`), and allow the SPA's origin in the store's CORS settings.
 
 ### 4.2 Redis usage
 - **R3:** `jobs:thumbnail` — `{ assetId, objectKey, variants: ["thumb-128","thumb-512"] }`
-  enqueued on confirm. Worker stores variants back in MinIO and inserts `asset_variants` rows
-  (or calls back via an internal endpoint — see Open Decisions).
+  enqueued on confirm. Worker stores variants back in MinIO and reports them through
+  `POST /assets/{id}/variants`; this service inserts the `asset_variants` rows (Decision D14).
+- **R3:** `jobs:index` — type `asset.index`, `{ assetId }`, enqueued on confirm for file search.
 
 ---
 
 ## 5. Internal Design — Upload & Process
 1. `POST /assets/upload-url`: insert `assets` row (`pending`), generate presigned PUT
-   (via `boto3.generate_presigned_url`), return.
+   (`generate_presigned_url` on the `boto3` S3 client), return.
 2. Client `PUT`s bytes directly to MinIO.
 3. `POST /assets/{id}/confirm`: HEAD the object to confirm existence/size/ETag, set
    `status='ready'`, `confirmed_at`, `checksum`.
-4. `XADD jobs:thumbnail` with the variants to generate.
-5. Worker consumes, generates variants (Pillow), stores them in MinIO, records
-   `asset_variants`.
+4. `XADD jobs:thumbnail` with the variants to generate (images only), and `XADD jobs:index`.
+5. Worker consumes, generates variants (Pillow), stores them in MinIO, and calls
+   `POST /assets/{id}/variants`, which records `asset_variants`.
 
 Orphan cleanup: `pending` assets older than a TTL (no confirm) are swept by a retention job
 (Worker) which deletes both the row and any stray object.
@@ -133,7 +140,8 @@ Common vars (Conventions §8). Plus:
 
 | Var | Notes |
 |-----|-------|
-| `OBJECT_STORE_ENDPOINT` | MinIO endpoint (or Azure Blob S3 endpoint). |
+| `OBJECT_STORE_ENDPOINT` | MinIO endpoint used by the service. |
+| `OBJECT_STORE_PUBLIC_ENDPOINT` | Browser-reachable endpoint used when signing URLs. |
 | `OBJECT_STORE_ACCESS_KEY` / `_SECRET_KEY` | Secret. |
 | `OBJECT_STORE_BUCKET` | Default bucket. |
 | `OBJECT_STORE_PRESIGN_TTL_SECONDS` | Default 900. |
@@ -155,4 +163,5 @@ Auth, errors, health, observability per Conventions. Metrics: `assets_uploaded_t
   (preferred) vs. emits an event the Asset service consumes. Recommend an internal endpoint.
 - Whether avatars/exports use the same bucket or dedicated buckets.
 - Virus/malware scanning of uploads before marking `ready`.
-- Direct Azure Blob SDK vs. S3-compat layer for the Azure phase (Conventions favours S3-compat).
+- Azure phase: `ObjectStore` implementation on the Azure Blob SDK (recommended) vs. a third-party
+  S3 gateway. Azure Blob has no native S3 API.

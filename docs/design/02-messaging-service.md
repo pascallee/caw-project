@@ -17,7 +17,7 @@ sub-second real-time delivery.
 **Owns:** channels and their membership/permissions, messages, threads, reactions,
 read receipts, typing indicators.
 **Produces:** index jobs to `jobs:index` (R3) for Elasticsearch (consumed by Worker).
-**Does NOT own:** search querying (read path goes to Elasticsearch directly or via a thin
+**Does NOT own:** the search index (the Worker writes it; this service at most exposes a thin
 search endpoint — see §3), file attachments (Asset Service owns blobs; messages reference asset IDs).
 
 ---
@@ -54,7 +54,7 @@ search endpoint — see §3), file attachments (Asset Service owns blobs; messag
 | POST | `/messages/{id}/reactions` | channel member | Add reaction `{ "emoji": ":+1:" }`. |
 | DELETE | `/messages/{id}/reactions/{emoji}` | channel member | Remove own reaction. |
 | POST | `/channels/{id}/read` | channel member | Mark read up to `{ "messageId": "..." }`. |
-| GET | `/search/messages?q=` | member | Thin proxy to Elasticsearch (optional). |
+| GET | `/search/messages?q=` | member | Thin proxy to Elasticsearch (optional). Must filter by the channels the caller can read. |
 
 `Message` DTO:
 ```json
@@ -115,9 +115,10 @@ CREATE TABLE channels (
     created_at   timestamptz NOT NULL DEFAULT now(),
     updated_at   timestamptz NOT NULL DEFAULT now(),
     archived_at  timestamptz NULL,
-    version      integer NOT NULL DEFAULT 0,
-    UNIQUE (workspace_id, name) WHERE kind = 'public'
+    version      integer NOT NULL DEFAULT 0
 );
+-- PostgreSQL only allows a partial uniqueness rule as an index, not a table constraint.
+CREATE UNIQUE INDEX ux_channels_public_name ON channels (workspace_id, name) WHERE kind = 'public';
 
 CREATE TABLE channel_members (
     channel_id   uuid NOT NULL REFERENCES channels(id),
@@ -151,6 +152,8 @@ CREATE TABLE reactions (
 );
 ```
 
+Channels use `archived_at` instead of `deleted_at` (overrides Conventions §3).
+
 Threading is single-level: a reply sets `thread_root_id` to the top-level message; replies to
 replies still point at the root. Read state is a per-member pointer (`last_read_id`); unread
 counts are derived (messages with `id > last_read_id`).
@@ -167,17 +170,18 @@ Mirrors the architecture's sequence diagram:
 1. Client emits the `send_message` event on the `/messaging` namespace.
 2. Persist to `messages` (PostgreSQL).
 3. Broadcast `message_received` to room `channel:{id}` via the R2 backplane.
-4. `XADD jobs:index` with payload `{ messageId, op: "upsert" }`.
+4. `XADD jobs:index`, type `message.upsert`, payload `{ messageId, op: "upsert" }`.
 5. Worker consumes and indexes into Elasticsearch (Worker doc owns the mapping).
 
-Edits/deletes follow the same persist → broadcast → enqueue(`op: upsert|delete`) pattern.
+Edits/deletes follow the same persist → broadcast → enqueue pattern (`message.upsert` /
+`message.delete`).
 
 ---
 
 ## 6. Configuration
 Common vars (Conventions §8): owns `POSTGRES_DSN`, uses `REDIS_CACHE_URL`,
 `REDIS_REALTIME_URL`, `REDIS_STREAMS_URL`. Plus `MESSAGING_MAX_BODY_CHARS` (default 8000),
-`MESSAGING_MAX_ATTACHMENTS` (default 10).
+`MESSAGING_MAX_ATTACHMENTS` (default 10), and `ELASTICSEARCH_URL` if `/search/messages` is enabled.
 
 ## 7. Cross-Cutting
 Auth, errors, pagination, observability, health per Conventions. Metrics:

@@ -17,7 +17,7 @@ non-interactive work. Scales horizontally via **KEDA** based on stream depth.
 **Owns:**
 - Consuming all `jobs:*` streams (Conventions §7).
 - The **Elasticsearch index lifecycle**: mappings, aliases, reindexing, and writes. ES is
-  write-only from the Worker; services read from ES directly (or via a search gateway).
+  written only by the Worker; Messaging (or a search gateway) reads from it.
 - Image thumbnailing/optimisation (Pillow).
 - Notification dispatch.
 - Export generation (canvas → PNG/SVG/PDF).
@@ -32,7 +32,7 @@ writes back via the owning service's internal endpoint where possible — see §
 - A long-running **asyncio** process; one supervised consumer coroutine per job type
   (no web framework for business logic).
 - `redis-py` (`redis.asyncio`) for R3 consumer groups (`XREADGROUP` / `XAUTOCLAIM`).
-- `elasticsearch` (the async `elasticsearch-py` client) for ES.
+- `elasticsearch[async]` (`AsyncElasticsearch` from `elasticsearch-py`) for ES.
 - `Pillow` for image work.
 - The shared S3-compatible `ObjectStore` (boto3/minio) for MinIO, reused from `collabhub-shared`.
 - SQLAlchemy 2.0 (async) + asyncpg for read access where needed.
@@ -63,7 +63,8 @@ The Worker emits no events of its own except results delivered back through owni
 
 ## 4. Elasticsearch Index Design
 
-Worker owns mappings + aliases. Read-side queries (from Messaging/SPA) hit the aliases.
+Worker owns mappings + aliases. Read-side queries from Messaging (or a search gateway) hit the
+aliases. The SPA never queries ES directly: ES does not know channel or document permissions.
 
 | Alias | Doc shape (key fields) | Source |
 |-------|------------------------|--------|
@@ -84,12 +85,16 @@ Worker owns mappings + aliases. Read-side queries (from Messaging/SPA) hit the a
 1. `XREADGROUP GROUP worker {consumer} COUNT n BLOCK m STREAMS jobs:x >`.
 2. For each entry: parse envelope, dispatch by `type`, run handler **idempotently** (keyed on
    `jobId`/natural key).
-3. On success `XACK`. On handler exception, do **not** ack; increment `attempt` on reclaim.
+3. On success `XACK`. On handler exception, do **not** ack; Redis increments the entry's delivery
+   count when it is reclaimed.
 4. Periodically `XAUTOCLAIM` stale pending entries (crashed consumers) past the visibility
-   timeout. After `maxAttempts` (5), `XADD` to `jobs:x:dead` and `XACK` the original.
+   timeout, reading delivery counts with `XPENDING`. After `maxAttempts` (5), `XADD` to
+   `jobs:x:dead` and `XACK` the original. The visibility timeout must exceed the longest handler.
+5. Periodically `XTRIM MINID` entries that are already processed (Conventions §7.1).
 
 Each consumer runs as its own asyncio task; CPU-heavy handlers (thumbnail/export) offload the
-blocking work to a thread/process pool so they don't stall the event loop.
+work to a process pool (the GIL limits what threads gain for Python code) so they don't stall the
+event loop.
 
 ### 5.2 Write-back rule
 Worker must not write to another service's primary tables directly. For results that must
@@ -99,8 +104,11 @@ service consumes. ES and MinIO are shared infrastructure the Worker is authorize
 (See Asset Open Decisions.)
 
 ### 5.3 Scaling (KEDA)
-`ScaledObject` with the Redis Streams scaler on `pendingEntriesCount` per stream; scale 0→N
-on depth, scale to zero when idle (except a floor for latency-sensitive `jobs:notify`).
+`ScaledObject` with the Redis Streams scaler on `lagCount` (plus `activationLagCount`) per stream;
+scale 0→N on lag, scale to zero when idle (except a floor for latency-sensitive `jobs:notify`).
+`pendingEntriesCount` cannot wake a Worker from zero: it counts entries already delivered to a
+consumer, and at zero replicas there is none. `lagCount` requires **Redis 7+** for R3. Lag excludes
+unacked entries, so also keep enough replicas running to finish and reclaim pending work.
 
 ---
 
@@ -119,7 +127,7 @@ Common vars (Conventions §8). Plus:
 
 ## 7. Cross-Cutting
 No inbound auth (no business HTTP); uses a **service token** for outbound internal calls.
-Trace continuity: read `traceId` from the job envelope and continue the span (Conventions §9).
+Trace continuity: read `traceparent` from the job envelope and continue the span (Conventions §9).
 Metrics: `jobs_processed_total{type,result}`, `jobs_dead_total{stream}`, handler duration
 histograms, ES bulk latency.
 

@@ -22,7 +22,7 @@ other. Details in the tables below (IDs in brackets).
   strategy. Touches Canvas + Worker (canvas search).
 - **Worker result write-back** [D14] — how the Worker reports results into a service's DB
   without sharing schemas. Touches Asset + Worker.
-- **Canvas search in Elasticsearch** [D12/D17] — requires Canvas to emit a text projection the
+- **Canvas search in Elasticsearch** [D12] — requires Canvas to emit a text projection the
   Worker indexes. Touches Canvas + Worker.
 
 ---
@@ -31,6 +31,7 @@ other. Details in the tables below (IDs in brackets).
 
 | ID | Decision | Default in docs | Recommendation | Scope |
 |----|----------|-----------------|----------------|-------|
+| D0 | Backend language and framework | 🟢 Python 3.12 + FastAPI, replacing .NET | Decided. Applies to Auth, Messaging, Canvas, Asset and Worker; the SPA stays TypeScript | Cross-cutting |
 | D1 | Do all services consult the Redis denylist on every request, or rely only on short token lifetime? | 🟡 Check-with-fail-open (Conv §5.2) | Confirm; fail-open is a security trade-off worth an explicit sign-off | Cross-cutting |
 | D2 | Single active workspace per token, or multiple with a switch flow? | 🟡 Single (`wsp` claim) | Decide early — drives token shape and every authz check | Cross-cutting (Conv, Auth) |
 | D3 | Primary-key type | 🟡 UUID v7 | Keep unless there's a reason for bigint/ULID | Cross-cutting |
@@ -54,8 +55,8 @@ other. Details in the tables below (IDs in brackets).
 |----|----------|-----------------|----------------|-------|
 | D9 | Yjs state column type | 🟡 `bytea` (+ optional derived JSONB) — note: original architecture said JSONB | Confirm bytea; Yjs is binary | Cross-cutting (Canvas, Worker) |
 | D10 | Storage strategy: snapshot-only vs. snapshot + append log | 🟡 Append log mentioned | Recommend snapshot + append log (durability between snapshots) | Canvas |
-| D11 | Server-side Yjs (`pycrdt` y-crdt binding) vs. trust a debounced client full-state push | 🔴 Open | Server-side binding if crash-correctness matters | Canvas |
-| D12 | Index canvas content in Elasticsearch? | 🔴 Open | Needs a Canvas → text projection; ties to D17 | Cross-cutting (Canvas, Worker) |
+| D11 | Server-side Yjs (`pycrdt` y-crdt binding) vs. trust a debounced client full-state push | 🔴 Open | `pycrdt`: the documented sync handshake already needs it (Canvas §2) | Canvas |
+| D12 | Index canvas content in Elasticsearch? | 🔴 Open | Needs a Canvas → text projection; also decides whether the `canvas` index ships in v1 | Cross-cutting (Canvas, Worker) |
 
 ## Asset
 
@@ -64,7 +65,7 @@ other. Details in the tables below (IDs in brackets).
 | D13 | Avatars/exports in shared bucket vs. dedicated buckets | 🔴 Open | — | Asset |
 | D14 | How Worker reports generated variants back | 🟡 Internal endpoint `POST /assets/{id}/variants` | Internal endpoint (no shared DB) | Cross-cutting (Asset, Worker) |
 | D15 | Virus/malware scan before marking `ready` | 🔴 Open | Add a scan hook if uploads are user-shared | Asset |
-| D15b | Azure phase: direct Blob SDK vs. S3-compat layer | 🟡 S3-compat | Keep S3-compat behind the `ObjectStore` protocol | Asset |
+| D15b | Azure phase: Blob SDK vs. third-party S3 gateway | 🔴 Open — previous default (Azure's own S3 layer) does not exist | Azure Blob SDK implementation behind the `ObjectStore` protocol | Asset |
 
 ## Worker
 
@@ -81,15 +82,34 @@ other. Details in the tables below (IDs in brackets).
 |----|----------|-----------------|----------------|-------|
 | D20 | React Native vs. PWA for mobile | 🔴 Open | Drives how much of `/lib` is platform-agnostic | Frontend |
 | D21 | Canvas renderer: Konva vs. PixiJS/WebGL vs. custom | 🔴 Open | Driven by expected document complexity | Frontend |
-| D22 | Refresh-token storage: HttpOnly cookie vs. in-app secure storage | 🔴 Open | HttpOnly cookie if same-site allows; avoid localStorage | Frontend (+ Auth) |
+| D22 | Refresh-token storage: HttpOnly cookie vs. in-app secure storage | 🔴 Open | HttpOnly cookie if same-site allows; avoid localStorage. A cookie changes the `/auth/token`, `/auth/refresh` and `/auth/logout` contracts | Frontend (+ Auth) |
 | D23 | Typed REST clients: generated from OpenAPI vs. hand-written | 🟡 Generated suggested | Generate from each service's OpenAPI | Frontend |
 | D24 | Client state manager: Zustand vs. Redux Toolkit | 🔴 Open | — | Frontend |
+| D25 | i18n library | 🔴 Open | — | Frontend |
+
+## Gaps Found in the Python Review
+
+Not covered by any design doc yet. Each needs a decision before the affected part is built.
+
+| ID | Gap | Why it matters | Scope |
+|----|-----|----------------|-------|
+| D26 | Service tokens: who issues them, with which claims and lifetime | The Worker needs one for `POST /assets/{id}/variants`; Auth has no endpoint for it | Cross-cutting (Auth, Worker, Asset) |
+| D27 | Worker access to other services' databases | Reading messages to index them and hard-deleting rows in retention sweeps conflict with the no-shared-database rule (Conventions §2, Worker §5.2) | Cross-cutting (Worker, all) |
+| D28 | Lost jobs if a service crashes between the database commit and `XADD` | That message is never indexed, or that thumbnail never made. Options: transactional outbox, or a periodic reconciliation job | Cross-cutting |
+| D29 | Forced sign-out and removed members | The denylist is keyed by `jti`, but Auth does not store issued `jti`s, so it can only revoke a token presented to it (logout). Options: per-user "not valid before" key, or store `jti`s | Cross-cutting (Auth) |
+| D30 | Real-time connections outliving the 15-minute access token | Tokens are checked only on connect, so a socket stays open after expiry, revocation or removal from a channel | Messaging, Canvas |
+| D31 | Duplicate messages when a send is retried after a reconnect | `send_message` has no client-generated ID to deduplicate on | Messaging, Frontend |
+| D32 | Concurrent snapshots and `document_updates.seq` allocation | Several pods can serve one document; without a lock or single owner they collide on `seq` or overwrite snapshots | Canvas |
+| D33 | Who may view an asset | Asset endpoints require `viewer`, but no table or rule defines it | Asset, Messaging, Canvas |
+| D34 | Who produces `jobs:notify` and schedules `jobs:retention` | The Worker consumes both; no doc produces them | Worker, Messaging |
+| D35 | `version` column on editable tables | Conventions §3 requires it for updatable rows; `messages` and `assets` lack it, and no API says how clients send the expected version | Auth, Messaging, Canvas, Asset |
 
 ---
 
 ## Notes
 - "Default in docs" means the source doc already assumes this and built around it; changing it
   means editing that doc.
-- Items marked 🟡 are safe to proceed on for early scaffolding; the 🔴 items mostly affect
-  later-stage work (mobile path, exports, search breadth) and can be deferred without blocking
-  a first build of the core services.
+- Items marked 🟡 are safe to proceed on for early scaffolding. Many 🔴 items affect only
+  later-stage work (mobile path, exports, search breadth) and can be deferred.
+- These do affect a first build of the core services: D5 and D22 (login and token handling), D11
+  and D32 (canvas sync), and D26–D31 and D33.
